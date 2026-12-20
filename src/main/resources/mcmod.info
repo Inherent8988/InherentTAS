@@ -1,0 +1,16 @@
+[
+{
+  "modid": "inherenttas",
+  "name": "InherentTAS",
+  "description": "Tool Assisted Speedrun: analyzes the world seed and, if it is suitable, starts a timer and plays the run by itself.",
+  "version": "${version}",
+  "mcversion": "${mcversion}",
+  "url": "",
+  "updateUrl": "",
+  "authorList": ["Inherent Studios"],
+  "credits": "",
+  "logoFile": "",
+  "screenshots": [],
+  "dependencies": []
+}
+]
