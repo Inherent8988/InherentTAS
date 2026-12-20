@@ -18,10 +18,10 @@ import java.util.PriorityQueue;
 import java.util.function.Predicate;
 
 /**
- * Dijkstra path search over "feet positions".
- * A node is a block position where the player's feet are, with a solid floor below.
- * Moves: walk, jump up one block, drop up to 3 blocks, and digging through blocks
- * (dig-stairs down, dig-stairs up, tunnels). Never walks into liquids, never digs next to lava.
+ * Path search over "feet positions" (a node = block where the feet are, with a solid floor below).
+ * Moves: walk, jump up one block, drop up to 3 blocks, dig tunnels / stairs, and (in dig mode)
+ * dig a straight shaft down. Never walks into liquids and never digs next to lava.
+ * With a hint position it runs a weighted A* (fast, not always the cheapest path).
  */
 public final class Pathfinder {
     private Pathfinder() {}
@@ -30,37 +30,63 @@ public final class Pathfinder {
         public final BlockPos pos;
         public final Node parent;
         public final double cost;
+        final double f;
         /** Blocks that must be removed before the player can enter this node. */
         public final List<BlockPos> breaks;
 
-        Node(BlockPos pos, Node parent, double cost, List<BlockPos> breaks) {
+        Node(BlockPos pos, Node parent, double cost, double f, List<BlockPos> breaks) {
             this.pos = pos;
             this.parent = parent;
             this.cost = cost;
+            this.f = f;
             this.breaks = breaks;
         }
     }
 
+    private static final class Ctx {
+        BlockPos hint;
+        double weight;
+        boolean shaft;
+        PriorityQueue<Node> open;
+        Map<Long, Double> best = new HashMap<>();
+
+        double h(BlockPos p) {
+            if (hint == null) return 0;
+            double dx = p.getX() - hint.getX();
+            double dz = p.getZ() - hint.getZ();
+            double dy = Math.abs(p.getY() - hint.getY());
+            return weight * (Math.sqrt(dx * dx + dz * dz) + 1.5 * dy);
+        }
+    }
+
     public static List<Node> find(World w, BlockPos start, Predicate<BlockPos> goal, int maxNodes) {
-        PriorityQueue<Node> open = new PriorityQueue<>(64, new Comparator<Node>() {
+        return find(w, start, goal, maxNodes, null, 0, false);
+    }
+
+    public static List<Node> find(World w, BlockPos start, Predicate<BlockPos> goal, int maxNodes,
+                                  BlockPos hint, double hintWeight, boolean shaft) {
+        final Ctx c = new Ctx();
+        c.hint = hint;
+        c.weight = hintWeight;
+        c.shaft = shaft;
+        c.open = new PriorityQueue<>(64, new Comparator<Node>() {
             @Override
             public int compare(Node a, Node b) {
-                return Double.compare(a.cost, b.cost);
+                return Double.compare(a.f, b.f);
             }
         });
-        Map<Long, Double> best = new HashMap<>();
-        Node first = new Node(start, null, 0, new ArrayList<BlockPos>());
-        open.add(first);
-        best.put(start.toLong(), 0.0);
+        Node first = new Node(start, null, 0, c.h(start), new ArrayList<BlockPos>());
+        c.open.add(first);
+        c.best.put(start.toLong(), 0.0);
         int expanded = 0;
 
-        while (!open.isEmpty() && expanded < maxNodes) {
-            Node n = open.poll();
-            Double b = best.get(n.pos.toLong());
+        while (!c.open.isEmpty() && expanded < maxNodes) {
+            Node n = c.open.poll();
+            Double b = c.best.get(n.pos.toLong());
             if (b != null && n.cost > b + 1e-9) continue;
             if (goal.test(n.pos)) return build(n);
             expanded++;
-            expand(w, n, open, best);
+            expand(w, n, c);
         }
         return null;
     }
@@ -72,38 +98,37 @@ public final class Pathfinder {
         return path;
     }
 
-    private static void add(PriorityQueue<Node> open, Map<Long, Double> best, Node parent,
-                            BlockPos pos, double cost, List<BlockPos> breaks) {
+    private static void add(Ctx c, Node parent, BlockPos pos, double cost, List<BlockPos> breaks) {
         double total = parent.cost + cost;
-        Double old = best.get(pos.toLong());
+        Double old = c.best.get(pos.toLong());
         if (old != null && old <= total) return;
-        best.put(pos.toLong(), total);
-        open.add(new Node(pos, parent, total, breaks));
+        c.best.put(pos.toLong(), total);
+        c.open.add(new Node(pos, parent, total, total + c.h(pos), breaks));
     }
 
-    private static void expand(World w, Node n, PriorityQueue<Node> open, Map<Long, Double> best) {
+    private static void expand(World w, Node n, Ctx c) {
         for (EnumFacing f : EnumFacing.HORIZONTALS) {
             BlockPos a = n.pos.offset(f);
             if (!loaded(w, a)) continue;
 
             List<BlockPos> br = new ArrayList<>();
-            double c = clear(w, a, br);
-            if (c >= 0) {
+            double cl = clear(w, a, br);
+            if (cl >= 0) {
                 if (solidFloor(w, a.down())) {
                     // plain walk (possibly digging a tunnel)
-                    add(open, best, n, a, 1 + c, br);
+                    add(c, n, a, 1 + cl, br);
 
                     // dig-stairs down: remove the floor and step into the hole
                     BlockPos hole = a.down();
-                    if (breakable(w, hole) && solidFloor(w, hole.down()) && loaded(w, hole.down())) {
+                    if (breakable(w, hole) && loaded(w, hole.down()) && solidFloor(w, hole.down())) {
                         List<BlockPos> br2 = new ArrayList<>(br);
                         br2.add(hole);
-                        add(open, best, n, hole, 1 + c + breakCost(w, hole) + 2.5, br2);
+                        add(c, n, hole, 1 + cl + breakCost(w, hole) + 2.5, br2);
                     }
                 } else {
                     // drop down up to 3 blocks
                     List<BlockPos> brk = new ArrayList<>(br);
-                    double cost = 1 + c;
+                    double cost = 1 + cl;
                     for (int k = 1; k <= 3; k++) {
                         BlockPos cell = a.down(k);
                         if (!loaded(w, cell)) break;
@@ -117,7 +142,7 @@ public final class Pathfinder {
                         }
                         cost += 1.2;
                         if (solidFloor(w, cell.down())) {
-                            add(open, best, n, cell, cost, new ArrayList<>(brk));
+                            add(c, n, cell, cost, new ArrayList<>(brk));
                             break;
                         }
                     }
@@ -143,10 +168,20 @@ public final class Pathfinder {
                     if (loaded(w, up.up())) {
                         double cc = clear(w, up, br3);
                         if (cc >= 0) {
-                            add(open, best, n, up, 2 + c3 + cc, br3);
+                            add(c, n, up, 2 + c3 + cc, br3);
                         }
                     }
                 }
+            }
+        }
+
+        // dig mode: straight shaft down (cannot be climbed back, used to reach a place below)
+        if (c.shaft) {
+            BlockPos d = n.pos.down();
+            if (loaded(w, d) && loaded(w, d.down()) && breakable(w, d) && solidFloor(w, d.down())) {
+                List<BlockPos> brs = new ArrayList<>();
+                brs.add(d);
+                add(c, n, d, 2.5 + breakCost(w, d), brs);
             }
         }
     }

@@ -18,6 +18,12 @@ public final class Tas {
     public static boolean autoAnalyze = true;
     /** Start the run automatically when the seed is suitable. */
     public static boolean autoStart = true;
+    /** Fast route (dig to the stronghold portal) instead of the full from-scratch route. */
+    public static boolean fastMode = true;
+    /** Maximum distance spawn -> stronghold for the fast route. */
+    public static int fastDistance = 150;
+    /** Maximum distance spawn -> stronghold for the full route. */
+    public static int fullDistance = 1800;
 
     private Tas() {}
 
@@ -39,14 +45,15 @@ public final class Tas {
         bot.stop();
         timer.reset();
         state = State.ANALYZING;
-        analyzer = new SeedAnalyzer(server);
-        Chat.say("Анализирую сид... (крепость, портал 12/12, расстояние)");
+        analyzer = new SeedAnalyzer(server, fastMode ? fastDistance : fullDistance);
+        Chat.say("Анализирую сид... (крепость не дальше " + (fastMode ? fastDistance : fullDistance)
+                + " блоков, портал 12/12). Режим: " + (fastMode ? "быстрый" : "полный"));
     }
 
     /** Skips the analysis (command /tas force). */
     public static void forceStart() {
         bot.stop();
-        startRun();
+        startRun(null);
     }
 
     public static void stop(boolean message) {
@@ -62,12 +69,12 @@ public final class Tas {
         }
     }
 
-    private static void startRun() {
+    private static void startRun(net.minecraft.util.math.BlockPos portal) {
         Minecraft mc = Minecraft.getMinecraft();
         mc.gameSettings.pauseOnLostFocus = false;
         timer.start();
         state = State.RUNNING;
-        bot.start();
+        bot.start(portal);
         Chat.good("Старт! Таймер запущен. Остановить: клавиша K или /tas stop");
     }
 
@@ -81,7 +88,7 @@ public final class Tas {
                 report(r);
                 if (r.ok) {
                     if (autoStart) {
-                        startRun();
+                        startRun(fastMode ? r.portal : null);
                     } else {
                         state = State.IDLE;
                         Chat.say("Сид подходит. Запуск: /tas force");

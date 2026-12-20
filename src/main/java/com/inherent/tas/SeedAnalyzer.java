@@ -25,8 +25,6 @@ import java.util.List;
  * The work is split into small steps (one per client tick) so the game does not freeze.
  */
 public class SeedAnalyzer {
-    /** Maximum horizontal distance spawn -> stronghold (blocks). */
-    public static int MAX_DISTANCE = 1800;
     /** Radius (in chunks) around the stronghold start that is scanned for the portal. */
     public static final int SCAN_RADIUS = 9;
     private static final int CHUNKS_PER_STEP = 8;
@@ -44,6 +42,7 @@ public class SeedAnalyzer {
     }
 
     private final MinecraftServer server;
+    private final int maxDistance;
     private volatile boolean pending;
     private volatile Result result;
 
@@ -60,8 +59,10 @@ public class SeedAnalyzer {
     private int eyes;
     private long sumX, sumY, sumZ;
 
-    public SeedAnalyzer(MinecraftServer server) {
+    /** @param maxDistance maximum horizontal distance spawn -> stronghold (blocks) */
+    public SeedAnalyzer(MinecraftServer server, int maxDistance) {
         this.server = server;
+        this.maxDistance = maxDistance;
     }
 
     public Result getResult() {
@@ -127,9 +128,9 @@ public class SeedAnalyzer {
         double dx = stronghold.getX() - spawn.getX();
         double dz = stronghold.getZ() - spawn.getZ();
         distance = Math.sqrt(dx * dx + dz * dz);
-        if (distance > MAX_DISTANCE) {
+        if (distance > maxDistance) {
             fail(String.format("крепость слишком далеко: %d блоков от спавна (максимум %d)",
-                    (int) distance, MAX_DISTANCE));
+                    (int) distance, maxDistance));
             return;
         }
 

@@ -43,13 +43,21 @@ public class Bot {
     private String failReason = "";
     private String status = "";
     private boolean eating;
+    private int tickCounter;
+    private int lastDim = Integer.MIN_VALUE;
+    private String lastDebug = "";
+    private int lastDebugTick = -1000;
+
+    /** Print what the bot is doing into the chat (helps to find where it gets stuck). */
+    public static boolean debugOn = true;
 
     // ------------------------------------------------------------------ control
 
-    public void start() {
+    /** @param portal position of the stronghold portal for the fast route, or null for the full route */
+    public void start(BlockPos portal) {
         stop();
         queue.clear();
-        queue.addAll(Tasks.plan());
+        queue.addAll(portal != null ? Tasks.fastPlan(portal) : Tasks.plan());
         current = null;
         finished = false;
         failed = false;
@@ -83,6 +91,14 @@ public class Bot {
         return status;
     }
 
+    public void debug(String text) {
+        if (!debugOn) return;
+        if (text.equals(lastDebug) && tickCounter - lastDebugTick < 60) return;
+        lastDebug = text;
+        lastDebugTick = tickCounter;
+        Chat.say("\u00a77" + text);
+    }
+
     private void fail(String reason) {
         failed = true;
         failReason = reason;
@@ -99,6 +115,16 @@ public class Bot {
             return;
         }
 
+        tickCounter++;
+        if (lastDim != p.dimension) {
+            // changed dimension: forget the old path / window
+            if (lastDim != Integer.MIN_VALUE) {
+                nav.cancel();
+                miner.reset();
+                crafter.clear();
+            }
+            lastDim = p.dimension;
+        }
         releaseAll();
         crafter.tick();
         if (p.isInWater() || p.isInLava()) press(mc.gameSettings.keyBindJump);
@@ -116,6 +142,7 @@ public class Bot {
                 return;
             }
             current.start(this);
+            debug("шаг: " + current.name());
         }
         status = current.name();
         Task.Status s = current.tick(this);
@@ -138,6 +165,10 @@ public class Bot {
     }
 
     // ------------------------------------------------------------------ keys / looking
+
+    public static net.minecraft.world.World world() {
+        return Minecraft.getMinecraft().world;
+    }
 
     public void press(KeyBinding k) {
         KeyBinding.setKeyBindState(k.getKeyCode(), true);
@@ -397,6 +428,25 @@ public class Bot {
             }
         }
         return false;
+    }
+
+    /** Puts the first item of the given kind into the hand. */
+    public boolean holdItem(final Item item) {
+        int hb = ensureHotbar(new Predicate<ItemStack>() {
+            @Override
+            public boolean test(ItemStack s) {
+                return s.getItem() == item;
+            }
+        });
+        if (hb < 0) return false;
+        mc.player.inventory.currentItem = hb;
+        return true;
+    }
+
+    /** Uses the held item once (throws a pearl, etc.). */
+    public void useHeldOnce() {
+        mc.playerController.processRightClick(mc.player, mc.world, EnumHand.MAIN_HAND);
+        mc.player.swingArm(EnumHand.MAIN_HAND);
     }
 
     public void rightClickBlock(BlockPos pos) {

@@ -36,6 +36,7 @@ public class Miner {
         if (!pos.equals(current)) {
             current = pos;
             ticks = 0;
+            bot.debug("ломаю " + st.getBlock().getLocalizedName() + " " + pos.getX() + " " + pos.getY() + " " + pos.getZ());
         }
         ticks++;
         bot.selectBestTool(st);

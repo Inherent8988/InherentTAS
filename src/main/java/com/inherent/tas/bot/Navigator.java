@@ -26,6 +26,8 @@ public class Navigator {
     private int stuckTicks;
     private int stuckStrikes;
     private boolean wiggle;
+    private BlockPos hint;
+    private boolean shaft;
 
     public Navigator(Bot bot) {
         this.bot = bot;
@@ -36,6 +38,13 @@ public class Navigator {
     }
 
     public void setGoal(Object key, Predicate<BlockPos> goal) {
+        setGoal(key, goal, null, false);
+    }
+
+    /** Goal with a direction hint (fast weighted A*) and optional "dig a shaft down" mode. */
+    public void setGoal(Object key, Predicate<BlockPos> goal, BlockPos hint, boolean shaft) {
+        this.hint = hint;
+        this.shaft = shaft;
         this.key = key;
         this.goal = goal;
         this.path = null;
@@ -66,8 +75,11 @@ public class Navigator {
             if (!p.onGround && !p.isInWater()) {
                 return Status.MOVING; // wait until we land
             }
-            path = Pathfinder.find(w, feet, goal, 6000);
+            path = Pathfinder.find(w, feet, goal, hint != null ? 25000 : 6000,
+                    hint, hint != null ? 6.0 : 0.0, shaft);
             idx = 1;
+            bot.debug(path == null ? "путь не найден из " + feet.getX() + " " + feet.getY() + " " + feet.getZ()
+                    : "путь найден: " + path.size() + " шагов");
             stuckTicks = 0;
             lastPos = null;
             if (path == null) {

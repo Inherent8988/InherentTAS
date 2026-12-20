@@ -2,11 +2,19 @@ package com.inherent.tas.bot;
 
 import com.inherent.tas.Chat;
 import net.minecraft.block.state.IBlockState;
+import net.minecraft.entity.boss.EntityDragon;
 import net.minecraft.entity.item.EntityItem;
 import net.minecraft.init.Blocks;
+import net.minecraft.init.Items;
+import net.minecraft.inventory.ClickType;
+import net.minecraft.inventory.Container;
+import net.minecraft.inventory.ContainerChest;
 import net.minecraft.inventory.ContainerWorkbench;
+import net.minecraft.inventory.Slot;
 import net.minecraft.item.ItemStack;
+import net.minecraft.util.math.AxisAlignedBB;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Vec3d;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -44,6 +52,22 @@ public final class Tasks {
         }, Rules::isCobbleItem, 14, 24));
         q.add(new TableCraft(Arrays.asList(Recipes.STONE_PICKAXE, Recipes.STONE_SWORD, Recipes.FURNACE)));
         q.add(new Say("Этап 1 готов: есть каменная кирка, меч и печь."));
+        return q;
+    }
+
+    /**
+     * Fast route (like the TAS): the seed analysis already knows where the stronghold portal is, so the bot
+     * digs straight to it, takes the loot from the chests, jumps into the End and shoots the dragon.
+     */
+    public static List<Task> fastPlan(BlockPos portal) {
+        List<Task> q = new ArrayList<>();
+        q.add(new Say("Быстрый режим: копаю прямо к порталу (" + portal.getX() + " " + portal.getY() + " " + portal.getZ() + ")"));
+        q.add(new DigTo(portal));
+        q.add(new LootChests(portal, 3));
+        q.add(new EnterPortal(portal));
+        q.add(new Say("Я в Энде. Пробую трюк: жемчуг + одна стрела."));
+        q.add(new PearlArrowKill());
+        q.add(new Say("Дракон убит!"));
         return q;
     }
 
@@ -148,7 +172,11 @@ public final class Tasks {
 
             if (target == null) {
                 target = b.findBlock(block, radius, bad);
-                if (target == null) return explore(b);
+                if (target == null) {
+                    b.debug("не вижу " + label + " рядом, иду искать");
+                    return explore(b);
+                }
+                b.debug("цель (" + label + "): " + target.getX() + " " + target.getY() + " " + target.getZ());
                 exploring = false;
                 b.nav.cancel();
             }
@@ -178,6 +206,7 @@ public final class Tasks {
             if (st == Navigator.Status.FAILED || st == Navigator.Status.ARRIVED) {
                 // arrived but cannot reach (or no path): give up on this block
                 if (st == Navigator.Status.FAILED || !b.canReach(t)) {
+                    b.debug("не дойти до цели " + t.getX() + " " + t.getY() + " " + t.getZ() + ", беру другую");
                     bad.add(t);
                     target = null;
                     b.nav.cancel();
@@ -427,6 +456,622 @@ public final class Tasks {
                 default:
                     return Status.FAILED;
             }
+        }
+    }
+
+    // ================================================================== DigTo
+
+    /** Digs / walks to a place near the given position (weighted A*, can dig shafts down). */
+    public static class DigTo extends Task {
+        private final BlockPos dest;
+        private final Object key = new Object();
+
+        public DigTo(BlockPos dest) {
+            this.dest = dest;
+        }
+
+        @Override
+        public String name() {
+            return "копаю к порталу";
+        }
+
+        @Override
+        public void start(Bot b) {
+            b.nav.cancel();
+        }
+
+        @Override
+        public Status tick(Bot b) {
+            if (b.nav.key() != key) {
+                final BlockPos d = dest;
+                b.nav.setGoal(key, new Predicate<BlockPos>() {
+                    @Override
+                    public boolean test(BlockPos p) {
+                        return Math.abs(p.getX() - d.getX()) <= 4 && Math.abs(p.getZ() - d.getZ()) <= 4
+                                && p.getY() >= d.getY() - 4 && p.getY() <= d.getY() + 2;
+                    }
+                }, dest, true);
+            }
+            Navigator.Status st = b.nav.tick();
+            if (st == Navigator.Status.ARRIVED) {
+                b.nav.cancel();
+                return Status.DONE;
+            }
+            if (st == Navigator.Status.FAILED) {
+                b.nav.cancel();
+                failMessage = "не могу докопать до портала";
+                return Status.FAILED;
+            }
+            return Status.RUNNING;
+        }
+    }
+
+    // ================================================================== LootChests
+
+    /** Opens chests near the portal and takes everything. */
+    public static class LootChests extends Task {
+        private final BlockPos portal;
+        private final int max;
+        private int looted;
+        private int state;
+        private int wait;
+        private int tries;
+        private int slotIdx;
+        private BlockPos chest;
+        private final Set<BlockPos> done = new HashSet<>();
+
+        public LootChests(BlockPos portal, int max) {
+            this.portal = portal;
+            this.max = max;
+        }
+
+        @Override
+        public String name() {
+            return "собираю лут";
+        }
+
+        @Override
+        public void start(Bot b) {
+            state = 0;
+            looted = 0;
+            done.clear();
+        }
+
+        @Override
+        public Status tick(Bot b) {
+            switch (state) {
+                case 0: {
+                    if (looted >= max) return Status.DONE;
+                    chest = b.findBlock(new Predicate<IBlockState>() {
+                        @Override
+                        public boolean test(IBlockState s) {
+                            return s.getBlock() == Blocks.CHEST;
+                        }
+                    }, 20, done);
+                    if (chest == null) return Status.DONE;
+                    if (chest.distanceSq(portal) > 40 * 40) {
+                        done.add(chest);
+                        return Status.RUNNING;
+                    }
+                    b.debug("сундук: " + chest.getX() + " " + chest.getY() + " " + chest.getZ());
+                    b.nav.cancel();
+                    state = 1;
+                    return Status.RUNNING;
+                }
+                case 1: {
+                    if (b.canReach(chest) && b.mc.player.getDistanceSq(chest) <= 16.0) {
+                        b.nav.cancel();
+                        state = 2;
+                        wait = 0;
+                        tries = 0;
+                        return Status.RUNNING;
+                    }
+                    final BlockPos c = chest;
+                    if (b.nav.key() != c) {
+                        b.nav.setGoal(c, new Predicate<BlockPos>() {
+                            @Override
+                            public boolean test(BlockPos p) {
+                                return Bot.reachFrom(p, c) && p.distanceSq(c) <= 9;
+                            }
+                        });
+                    }
+                    Navigator.Status st = b.nav.tick();
+                    if (st == Navigator.Status.FAILED) {
+                        done.add(chest);
+                        b.nav.cancel();
+                        state = 0;
+                    }
+                    return Status.RUNNING;
+                }
+                case 2: {
+                    if (b.mc.player.openContainer instanceof ContainerChest) {
+                        state = 3;
+                        slotIdx = 0;
+                        return Status.RUNNING;
+                    }
+                    if (wait > 0) {
+                        wait--;
+                        return Status.RUNNING;
+                    }
+                    if (++tries > 6) {
+                        done.add(chest);
+                        state = 0;
+                        return Status.RUNNING;
+                    }
+                    b.rightClickBlock(chest);
+                    wait = 10;
+                    return Status.RUNNING;
+                }
+                default: {
+                    Container c = b.mc.player.openContainer;
+                    if (c instanceof ContainerChest) {
+                        while (slotIdx < c.inventorySlots.size()) {
+                            Slot s = c.getSlot(slotIdx++);
+                            if (s.inventory != b.mc.player.inventory && s.getHasStack()) {
+                                b.mc.playerController.windowClick(c.windowId, s.slotNumber, 0,
+                                        ClickType.QUICK_MOVE, b.mc.player);
+                                return Status.RUNNING;
+                            }
+                        }
+                    }
+                    b.mc.player.closeScreen();
+                    done.add(chest);
+                    looted++;
+                    state = 0;
+                    return Status.RUNNING;
+                }
+            }
+        }
+    }
+
+    // ================================================================== EnterPortal
+
+    /** Walks to the end portal and jumps in. */
+    public static class EnterPortal extends Task {
+        private final BlockPos portal;
+        private final Object key = new Object();
+        private int state;
+        private int ticks;
+
+        public EnterPortal(BlockPos portal) {
+            this.portal = portal;
+        }
+
+        @Override
+        public String name() {
+            return "иду в портал";
+        }
+
+        @Override
+        public void start(Bot b) {
+            state = 0;
+            ticks = 0;
+            b.nav.cancel();
+        }
+
+        @Override
+        public Status tick(Bot b) {
+            if (b.mc.player.dimension == 1) {
+                b.nav.cancel();
+                return Status.DONE;
+            }
+            if (state == 0) {
+                if (b.nav.key() != key) {
+                    final BlockPos d = portal;
+                    b.nav.setGoal(key, new Predicate<BlockPos>() {
+                        @Override
+                        public boolean test(BlockPos p) {
+                            return Math.abs(p.getX() - d.getX()) <= 5 && Math.abs(p.getZ() - d.getZ()) <= 5
+                                    && Math.abs(p.getY() - d.getY()) <= 3 && Pathfinder.solidFloor(Bot.world(), p.down());
+                        }
+                    }, portal, true);
+                }
+                Navigator.Status st = b.nav.tick();
+                if (st == Navigator.Status.ARRIVED) {
+                    b.nav.cancel();
+                    state = 1;
+                } else if (st == Navigator.Status.FAILED) {
+                    b.nav.cancel();
+                    failMessage = "не дошёл до портала";
+                    return Status.FAILED;
+                }
+                return Status.RUNNING;
+            }
+            // final approach: run into the portal
+            BlockPos pb = b.findBlock(new Predicate<IBlockState>() {
+                @Override
+                public boolean test(IBlockState s) {
+                    return s.getBlock() == Blocks.END_PORTAL;
+                }
+            }, 8, null);
+            if (pb == null) {
+                failMessage = "портал не активен";
+                return Status.FAILED;
+            }
+            b.lookAt(new Vec3d(pb.getX() + 0.5, pb.getY() + 0.5, pb.getZ() + 0.5));
+            b.press(b.mc.gameSettings.keyBindForward);
+            b.press(b.mc.gameSettings.keyBindSprint);
+            if (b.mc.player.onGround && ticks % 8 == 0) b.press(b.mc.gameSettings.keyBindJump);
+            if (++ticks > 160) {
+                failMessage = "не получилось войти в портал";
+                return Status.FAILED;
+            }
+            return Status.RUNNING;
+        }
+    }
+
+    // ================================================================== KillDragon
+
+    /** Shoots the ender dragon with a bow (the real "bug" kill is not implemented yet). */
+    public static class KillDragon extends Task {
+        private int ticks;
+        private int hold;
+        private boolean seen;
+        private int waitDragon;
+
+        @Override
+        public String name() {
+            return "стреляю по дракону";
+        }
+
+        @Override
+        public void start(Bot b) {
+            ticks = 0;
+            hold = 0;
+            seen = false;
+            waitDragon = 0;
+        }
+
+        @Override
+        public Status tick(Bot b) {
+            if (b.mc.player.dimension != 1) {
+                failMessage = "я не в Энде";
+                return Status.FAILED;
+            }
+            if (++ticks > 20 * 120) {
+                failMessage = "дракон не убит за 2 минуты";
+                return Status.FAILED;
+            }
+            Vec3d me = b.mc.player.getPositionVector();
+            List<EntityDragon> dragons = b.mc.world.getEntitiesWithinAABB(EntityDragon.class,
+                    new AxisAlignedBB(me.x - 250, 0, me.z - 250, me.x + 250, 256, me.z + 250));
+            EntityDragon d = null;
+            for (EntityDragon e : dragons) {
+                if (!e.isDead) d = e;
+            }
+            if (d == null) {
+                if (seen) return Status.DONE;
+                if (++waitDragon > 20 * 15) {
+                    failMessage = "дракона нет";
+                    return Status.FAILED;
+                }
+                return Status.RUNNING;
+            }
+            seen = true;
+            if (d.getHealth() <= 0) return Status.DONE;
+
+            int hb = b.ensureHotbar(new Predicate<ItemStack>() {
+                @Override
+                public boolean test(ItemStack s) {
+                    return s.getItem() == Items.BOW;
+                }
+            });
+            if (hb < 0) {
+                failMessage = "нет лука";
+                return Status.FAILED;
+            }
+            if (b.count(new Predicate<ItemStack>() {
+                @Override
+                public boolean test(ItemStack s) {
+                    return s.getItem() == Items.ARROW;
+                }
+            }) == 0) {
+                failMessage = "нет стрел";
+                return Status.FAILED;
+            }
+            b.mc.player.inventory.currentItem = hb;
+            double dist = b.mc.player.getDistance(d);
+            Vec3d aim = new Vec3d(d.posX + d.motionX * dist / 3.0, d.posY + d.height / 2 + d.motionY * dist / 3.0 + dist * 0.03,
+                    d.posZ + d.motionZ * dist / 3.0);
+            b.lookAt(aim);
+            hold++;
+            if (hold <= 22) {
+                b.press(b.mc.gameSettings.keyBindUseItem);
+            } else if (hold > 25) {
+                hold = 0;
+            }
+            return Status.RUNNING;
+        }
+    }
+
+    // ================================================================== PearlArrowKill
+
+    /**
+     * EXPERIMENTAL one-arrow dragon kill (as described for the TAS runs):
+     * a pearl teleports the player into the dragon, the dragon's knockback gives the drawn arrow a huge speed
+     * and the arrow kills the dragon in one hit. A second pearl, thrown earlier, brings the player back safely.
+     * Falls back to plain bow shots when there are not enough pearls or the trick keeps failing.
+     */
+    public static class PearlArrowKill extends Task {
+        /** The bow is released when the player is this close to the dragon (blocks). */
+        public static double releaseDist = 4.5;
+        /** Multiplier for how far ahead of the dragon the pearl is aimed. */
+        public static double leadScale = 1.0;
+        /** Distance of the "return" pearl from the player (blocks). */
+        public static int farDist = 35;
+
+        private final KillDragon fallback = new KillDragon();
+        private boolean useFallback;
+        private int state;
+        private int ticks;
+        private int total;
+        private int attempts;
+        private int wait;
+        private boolean seen;
+        private Vec3d landTarget;
+        private Vec3d farTarget;
+        private Vec3d prevDragon;
+        private Vec3d dragonVel = Vec3d.ZERO;
+
+        @Override
+        public String name() {
+            return "трюк: жемчуг + стрела";
+        }
+
+        @Override
+        public void start(Bot b) {
+            useFallback = false;
+            state = 0;
+            ticks = 0;
+            total = 0;
+            attempts = 0;
+            wait = 0;
+            seen = false;
+            prevDragon = null;
+            dragonVel = Vec3d.ZERO;
+            fallback.start(b);
+        }
+
+        private static EntityDragon findDragon(Bot b) {
+            Vec3d me = b.mc.player.getPositionVector();
+            List<EntityDragon> list = b.mc.world.getEntitiesWithinAABB(EntityDragon.class,
+                    new AxisAlignedBB(me.x - 300, 0, me.z - 300, me.x + 300, 256, me.z + 300));
+            EntityDragon best = null;
+            for (EntityDragon e : list) {
+                if (!e.isDead) best = e;
+            }
+            return best;
+        }
+
+        private static boolean isPearl(ItemStack s) {
+            return s.getItem() == Items.ENDER_PEARL;
+        }
+
+        private void aim(Bot b, double[] sol) {
+            b.mc.player.rotationYaw = (float) sol[0];
+            b.mc.player.rotationPitch = (float) sol[1];
+        }
+
+        @Override
+        public Status tick(Bot b) {
+            if (useFallback) return fallback.tick(b);
+            net.minecraft.client.entity.EntityPlayerSP p = b.mc.player;
+            if (p.dimension != 1) {
+                failMessage = "я не в Энде";
+                return Status.FAILED;
+            }
+            if (++total > 20 * 150) {
+                failMessage = "трюк не удался за 2.5 минуты";
+                return Status.FAILED;
+            }
+
+            EntityDragon d = findDragon(b);
+            if (d != null) {
+                seen = true;
+                Vec3d pos = new Vec3d(d.posX, d.posY + 1.5, d.posZ);
+                if (prevDragon != null) {
+                    dragonVel = dragonVel.scale(0.6).add(pos.subtract(prevDragon).scale(0.4));
+                }
+                prevDragon = pos;
+                if (d.getHealth() <= 0) return Status.DONE;
+            } else if (seen) {
+                return Status.DONE;
+            }
+
+            int arrows = b.count(new Predicate<ItemStack>() {
+                @Override
+                public boolean test(ItemStack s) {
+                    return s.getItem() == Items.ARROW;
+                }
+            });
+            int bows = b.count(new Predicate<ItemStack>() {
+                @Override
+                public boolean test(ItemStack s) {
+                    return s.getItem() == Items.BOW;
+                }
+            });
+            int pearls = b.count(new Predicate<ItemStack>() {
+                @Override
+                public boolean test(ItemStack s) {
+                    return isPearl(s);
+                }
+            });
+            if (bows == 0 || arrows == 0) {
+                failMessage = "нет лука или стрел";
+                return Status.FAILED;
+            }
+            if (pearls < 2) {
+                b.debug("жемчуга меньше двух (" + pearls + "), стреляю из лука обычным способом");
+                useFallback = true;
+                return Status.RUNNING;
+            }
+
+            Vec3d eye = p.getPositionEyes(1.0F);
+            switch (state) {
+                case 0: { // aim the first pearl at the island (a pearl flies about 40 blocks at most)
+                    double len = Math.sqrt(p.posX * p.posX + p.posZ * p.posZ);
+                    if (len < 1) len = 1;
+                    double ux = -p.posX / len;
+                    double uz = -p.posZ / len;
+                    Vec3d bestTarget = null;
+                    double[] bestSol = null;
+                    for (int dist = 40; dist >= 15; dist -= 2) {
+                        int tx = (int) Math.round(p.posX + ux * dist);
+                        int tz = (int) Math.round(p.posZ + uz * dist);
+                        if (!b.mc.world.isBlockLoaded(new BlockPos(tx, 64, tz))) continue;
+                        int h = b.mc.world.getHeight(new BlockPos(tx, 0, tz));
+                        if (h < 40) continue; // void
+                        Vec3d t = new Vec3d(tx + 0.5, h - 0.5, tz + 0.5);
+                        double[] sol = Ballistics.solve(eye, t);
+                        if (sol[3] <= 1.5) {
+                            bestTarget = t;
+                            bestSol = sol;
+                            break;
+                        }
+                    }
+                    if (bestTarget == null) {
+                        failMessage = "не нашёл, куда бросить жемчуг на остров";
+                        return Status.FAILED;
+                    }
+                    landTarget = bestTarget;
+                    aim(b, bestSol);
+                    b.holdItem(Items.ENDER_PEARL);
+                    b.debug("бросаю жемчуг на остров: " + (int) landTarget.x + " " + (int) landTarget.y + " " + (int) landTarget.z);
+                    state = 1;
+                    return Status.RUNNING;
+                }
+                case 1: { // throw (the rotation was sent to the server during the previous tick)
+                    b.holdItem(Items.ENDER_PEARL);
+                    b.useHeldOnce();
+                    ticks = 0;
+                    state = 2;
+                    return Status.RUNNING;
+                }
+                case 2: { // wait for the teleport
+                    ticks++;
+                    double dx = p.posX - landTarget.x;
+                    double dz = p.posZ - landTarget.z;
+                    if (dx * dx + dz * dz < 64) {
+                        b.debug("я на острове, жду дракона");
+                        state = 3;
+                        wait = 20;
+                    } else if (ticks > 140) {
+                        failMessage = "жемчуг не телепортировал на остров";
+                        return Status.FAILED;
+                    }
+                    return Status.RUNNING;
+                }
+                case 3: { // wait until the dragon is in range
+                    if (wait > 0) {
+                        wait--;
+                        return Status.RUNNING;
+                    }
+                    if (d == null) return Status.RUNNING;
+                    double dist = p.getDistance(d);
+                    if (dist >= 10 && dist <= 30 && p.canEntityBeSeen(d) && pickFarTarget(b, d)) {
+                        double[] far = Ballistics.solve(eye, farTarget);
+                        aim(b, far);
+                        b.holdItem(Items.ENDER_PEARL);
+                        b.debug("дракон в " + (int) dist + " блоках: бросаю возвратный жемчуг");
+                        state = 4;
+                    }
+                    return Status.RUNNING;
+                }
+                case 4: { // throw the return pearl
+                    b.holdItem(Items.ENDER_PEARL);
+                    b.useHeldOnce();
+                    state = 5;
+                    return Status.RUNNING;
+                }
+                case 5: { // aim at the dragon
+                    if (d == null) {
+                        state = 3;
+                        return Status.RUNNING;
+                    }
+                    Vec3d now = new Vec3d(d.posX, d.posY + 1.5, d.posZ);
+                    double dist = eye.distanceTo(now);
+                    double t = dist / 1.3;
+                    Vec3d target = now.add(dragonVel.scale(t * leadScale));
+                    double[] sol = Ballistics.solve(eye, target);
+                    t = sol[2];
+                    target = now.add(dragonVel.scale(t * leadScale));
+                    sol = Ballistics.solve(eye, target);
+                    aim(b, sol);
+                    b.holdItem(Items.ENDER_PEARL);
+                    state = 6;
+                    return Status.RUNNING;
+                }
+                case 6: { // throw the pearl into the dragon, then draw the bow
+                    b.holdItem(Items.ENDER_PEARL);
+                    b.useHeldOnce();
+                    ticks = 0;
+                    state = 7;
+                    return Status.RUNNING;
+                }
+                case 7: { // draw the bow, release as soon as we are inside the dragon
+                    ticks++;
+                    b.holdItem(Items.BOW);
+                    b.press(b.mc.gameSettings.keyBindUseItem);
+                    if (d != null) {
+                        b.lookAt(new Vec3d(d.posX, d.posY + 1.5, d.posZ));
+                        if (p.getDistance(d) <= releaseDist) {
+                            b.mc.playerController.onStoppedUsingItem(p);
+                            b.debug("выстрел из дракона!");
+                            state = 8;
+                            ticks = 0;
+                            return Status.RUNNING;
+                        }
+                    }
+                    if (ticks > 90) {
+                        b.debug("жемчуг не попал в дракона");
+                        b.holdItem(Items.ENDER_PEARL); // changing the item cancels the draw without shooting
+                        attempts++;
+                        state = 3;
+                        wait = 40;
+                    }
+                    return Status.RUNNING;
+                }
+                default: { // check the result
+                    ticks++;
+                    if (ticks < 14) return Status.RUNNING;
+                    if (d == null || d.getHealth() <= 0) return Status.DONE;
+                    attempts++;
+                    b.debug("дракон жив (попытка " + attempts + ")");
+                    if (attempts >= 3) {
+                        useFallback = true;
+                    } else {
+                        state = 3;
+                        wait = 40;
+                    }
+                    return Status.RUNNING;
+                }
+            }
+        }
+
+        /** Picks a landing point for the return pearl: on the island, far from the dragon. */
+        private boolean pickFarTarget(Bot b, EntityDragon d) {
+            net.minecraft.client.entity.EntityPlayerSP p = b.mc.player;
+            Vec3d eye = p.getPositionEyes(1.0F);
+            double bestScore = -1;
+            Vec3d best = null;
+            for (int a = 0; a < 360; a += 20) {
+                double rad = Math.toRadians(a);
+                int x = (int) Math.round(p.posX + Math.cos(rad) * farDist);
+                int z = (int) Math.round(p.posZ + Math.sin(rad) * farDist);
+                if (!b.mc.world.isBlockLoaded(new BlockPos(x, 64, z))) continue;
+                int h = b.mc.world.getHeight(new BlockPos(x, 0, z));
+                if (h < 40) continue; // not island ground (void)
+                Vec3d t = new Vec3d(x + 0.5, h - 0.5, z + 0.5);
+                double[] sol = Ballistics.solve(eye, t);
+                if (sol[3] > 2.0) continue;
+                double score = t.distanceTo(new Vec3d(d.posX, d.posY, d.posZ));
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = t;
+                }
+            }
+            farTarget = best;
+            return best != null;
         }
     }
 }
