@@ -919,7 +919,7 @@ public final class Tasks {
                         int tx = (int) Math.round(p.posX + ux * dist);
                         int tz = (int) Math.round(p.posZ + uz * dist);
                         if (!b.mc.world.isBlockLoaded(new BlockPos(tx, 64, tz))) continue;
-                        int h = b.mc.world.getHeight(new BlockPos(tx, 0, tz));
+                        int h = b.mc.world.getHeight(tx, tz);
                         if (h < 40) continue; // void
                         Vec3d t = new Vec3d(tx + 0.5, h - 0.5, tz + 0.5);
                         double[] sol = Ballistics.solve(eye, t);
@@ -1059,7 +1059,7 @@ public final class Tasks {
                 int x = (int) Math.round(p.posX + Math.cos(rad) * farDist);
                 int z = (int) Math.round(p.posZ + Math.sin(rad) * farDist);
                 if (!b.mc.world.isBlockLoaded(new BlockPos(x, 64, z))) continue;
-                int h = b.mc.world.getHeight(new BlockPos(x, 0, z));
+                int h = b.mc.world.getHeight(x, z);
                 if (h < 40) continue; // not island ground (void)
                 Vec3d t = new Vec3d(x + 0.5, h - 0.5, z + 0.5);
                 double[] sol = Ballistics.solve(eye, t);
